@@ -9,7 +9,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # ROS 2 Jazzy 環境が未読み込みであれば読み込む
 if [ -f /opt/ros/jazzy/setup.bash ]; then
   # shellcheck disable=SC1091
+  set +u
   source /opt/ros/jazzy/setup.bash
+  set -u
 fi
 
 send_stop_cmd() {
