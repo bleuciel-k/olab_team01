@@ -71,7 +71,7 @@ python3 "$SCRIPT_DIR/wall_distance_node.py" &
 PIDS+=($!)
 
 echo "[run_all] 2/3 cam_sample.py を起動します..."
-python3 "$SCRIPT_DIR/cam_sample.py" &
+python3 "$SCRIPT_DIR/cam_sample.py" --ros-args -p show_image:=true &
 PIDS+=($!)
 
 # センサー・カメラノードの起動を少し待ってから移動制御ノードを起動する
