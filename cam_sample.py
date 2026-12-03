@@ -1,303 +1,137 @@
-"""白い壁面の黒い矢印 (LEFT / RIGHT) とひし形 (DIAMOND) を検出するカメラノード (ROS 2 Jazzy)
+"""ROS 2 カメラ画像から迷路の標識を判別する。"""
 
-- /image_raw を受信してリアルタイム表示する（元の cam_sample.py と同じ QoS=10 を使用）
-- 認識した矢印・ひし形の輪郭を点（ドット）で囲んで画面に表示する
-- 認識結果 ("LEFT", "RIGHT", "DIAMOND", "NONE") を /sign_direction に配信する
-"""
-
-from __future__ import annotations
-
-import math
-from typing import Optional, Tuple
+from statistics import median
 
 import cv2
-from cv_bridge import CvBridge, CvBridgeError
-import numpy as np
 import rclpy
+from cv_bridge import CvBridge, CvBridgeError
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 
 
-class BlackSignDetector:
-    """白い壁上の黒い矢印 (LEFT/RIGHT) とひし形 (DIAMOND) を形状プロファイルで判定する"""
-
-    def __init__(
-        self,
-        black_threshold: int = 100,
-        min_contrast: float = 35.0,
-        min_area_ratio: float = 0.002,
-        max_area_ratio: float = 0.45,
-        roi_margin_ratio: float = 0.05,
-    ) -> None:
-        self.black_threshold = black_threshold
-        self.min_contrast = min_contrast
-        self.min_area_ratio = min_area_ratio
-        self.max_area_ratio = max_area_ratio
-        self.roi_margin_ratio = roi_margin_ratio
-        self._kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-
-    def detect(
-        self, bgr_image: np.ndarray
-    ) -> Tuple[str, Optional[Tuple[int, int, int, int]], Optional[np.ndarray]]:
-        """(ラベル, 外接矩形, 描画用ポリゴン頂点) を返す"""
-        img_h, img_w = bgr_image.shape[:2]
-        mx = int(img_w * self.roi_margin_ratio)
-        my = int(img_h * self.roi_margin_ratio)
-        roi = bgr_image[my : img_h - my, mx : img_w - mx]
-        roi_h, roi_w = roi.shape[:2]
-        roi_area = float(roi_h * roi_w)
-
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-
-        # 暗い画素だけを直接抽出する（白い壁のみの誤検出を防ぐ）
-        _, binary = cv2.threshold(
-            blurred, self.black_threshold, 255, cv2.THRESH_BINARY_INV
-        )
-        binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, self._kernel, iterations=1)
-        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, self._kernel, iterations=1)
-
-        contours, _ = cv2.findContours(
-            binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-        )
-
-        min_area = self.min_area_ratio * roi_area
-        max_area = self.max_area_ratio * roi_area
-
-        for cnt in sorted(contours, key=cv2.contourArea, reverse=True):
-            area = float(cv2.contourArea(cnt))
-            if area < min_area or area > max_area:
-                continue
-
-            bx, by, bw, bh = cv2.boundingRect(cnt)
-            if bw < 16 or bh < 16:
-                continue
-
-            # ROIの端に接して切れている輪郭は除外する
-            if bx <= 2 or by <= 2 or (bx + bw) >= (roi_w - 2) or (by + bh) >= (roi_h - 2):
-                continue
-
-            aspect = bw / float(bh)
-            if aspect < 0.55 or aspect > 3.5:
-                continue
-
-            # 候補領域の局所コントラスト確認（周囲の白い壁より十分暗いか）
-            pad = 6
-            px1 = max(0, bx - pad)
-            py1 = max(0, by - pad)
-            px2 = min(roi_w, bx + bw + pad)
-            py2 = min(roi_h, by + bh + pad)
-
-            local_mask = np.zeros((bh, bw), dtype=np.uint8)
-            shifted = cnt - np.array([[[bx, by]]])
-            cv2.drawContours(local_mask, [shifted], -1, 255, cv2.FILLED)
-
-            fg_vals = gray[by : by + bh, bx : bx + bw][local_mask > 0]
-            bg_patch = gray[py1:py2, px1:px2]
-            bg_vals = bg_patch[bg_patch > self.black_threshold]
-            if fg_vals.size == 0 or bg_vals.size == 0:
-                continue
-            if float(np.mean(bg_vals)) - float(np.mean(fg_vals)) < self.min_contrast:
-                continue
-
-            label = self._classify_mask(cnt, local_mask, area, bw, bh)
-            if label != "NONE":
-                peri = cv2.arcLength(cnt, True)
-                approx = cv2.approxPolyDP(cnt, 0.015 * peri, True).reshape(-1, 2)
-                approx[:, 0] += mx
-                approx[:, 1] += my
-                full_box = (bx + mx, by + my, bw, bh)
-                return label, full_box, approx
-
-        return "NONE", None, None
-
-    @staticmethod
-    def _classify_mask(
-        cnt: np.ndarray, mask: np.ndarray, area: float, bw: int, bh: int
-    ) -> str:
-        """黒い図形マスクから DIAMOND / LEFT / RIGHT を頂点数に依存せず判定する"""
-        # 上下対称性チェック（矢印・ひし形はいずれも上下におおむね対称）
-        top_half = float(np.count_nonzero(mask[: bh // 2, :]))
-        bot_half = float(np.count_nonzero(mask[bh - bh // 2 :, :]))
-        if max(top_half, bot_half) == 0.0:
-            return "NONE"
-        if min(top_half, bot_half) / max(top_half, bot_half) < 0.62:
-            return "NONE"
-
-        extent = area / float(bw * bh)
-        hull_area = float(cv2.contourArea(cv2.convexHull(cnt)))
-        solidity = area / hull_area if hull_area > 0.0 else 0.0
-
-        # 列ごとの縦幅プロファイル（0.0〜1.0 に正規化）
-        col_spans = np.zeros(bw, dtype=np.float32)
-        for col in range(bw):
-            ys = np.nonzero(mask[:, col])[0]
-            if ys.size > 0:
-                col_spans[col] = float(ys[-1] - ys[0] + 1) / float(bh)
-
-        edge_w = max(2, int(0.10 * bw))
-        left_edge = float(np.mean(col_spans[:edge_w]))
-        right_edge = float(np.mean(col_spans[-edge_w:]))
-
-        left_mid = float(np.mean(col_spans[int(0.15 * bw) : int(0.42 * bw)]))
-        right_mid = float(np.mean(col_spans[int(0.58 * bw) : int(0.85 * bw)]))
-
-        max_span = float(np.max(col_spans))
-        wide_cols = np.where(col_spans >= 0.85 * max_span)[0]
-        wide_center = float(np.mean(wide_cols)) / float(max(1, bw - 1)) if wide_cols.size > 0 else 0.5
-
-        # 1. ひし形 (DIAMOND): 凸図形・外接矩形充填率 ~0.5・左右対称・両端が尖る
-        aspect = bw / float(bh)
-        if (
-            0.65 <= aspect <= 1.55
-            and solidity >= 0.84
-            and 0.36 <= extent <= 0.65
-            and 0.40 <= wide_center <= 0.60
-            and left_edge < 0.45
-            and right_edge < 0.45
-        ):
-            return "DIAMOND"
-
-        # 2. ブロック矢印 (➡ / ⬅): 矢じりの羽根側が広く、先端が細く尖り、反対側に細い軸がある
-        if aspect >= 0.80:
-            # 右向きブロック矢印: 広い部分が右寄り、右端が尖る、左半分が軸で細い
-            if wide_center >= 0.52 and right_edge < 0.48 and left_mid < 0.75:
-                return "RIGHT"
-            # 左向きブロック矢印: 広い部分が左寄り、左端が尖る、右半分が軸で細い
-            if wide_center <= 0.48 and left_edge < 0.48 and right_mid < 0.75:
-                return "LEFT"
-
-            # 三角形矢印 (▶ / ◀): 片方の端が広く、反対側の端が尖る
-            if left_edge > 0.60 and right_edge < 0.38:
-                return "RIGHT"
-            if right_edge > 0.60 and left_edge < 0.38:
-                return "LEFT"
-
-        return "NONE"
-
-
-def draw_dotted_outline(
-    image: np.ndarray,
-    vertices: np.ndarray,
-    label: str,
-    box: Tuple[int, int, int, int],
-    dot_spacing_px: float = 10.0,
-) -> None:
-    """認識した矢印・ひし形の周囲を点（ドット）で囲んで表示する"""
-    dot_color = (255, 180, 0) if label == "DIAMOND" else (0, 230, 0)
-
-    n = len(vertices)
-    if n >= 2:
-        for i in range(n):
-            p1 = vertices[i]
-            p2 = vertices[(i + 1) % n]
-            dx = float(p2[0] - p1[0])
-            dy = float(p2[1] - p1[1])
-            seg_len = math.hypot(dx, dy)
-            steps = max(1, int(seg_len // dot_spacing_px))
-            for s in range(steps):
-                t = s / float(steps)
-                px = int(round(p1[0] + dx * t))
-                py = int(round(p1[1] + dy * t))
-                cv2.circle(image, (px, py), 3, dot_color, -1)
-
-        # 頂点をオレンジの大きめの点で強調する
-        for vx, vy in vertices:
-            cv2.circle(image, (int(vx), int(vy)), 5, (0, 100, 255), -1)
-
-    x, y, _, _ = box
-    cv2.putText(
-        image,
-        f"DETECTED: {label}",
-        (x, max(24, y - 10)),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.75,
-        dot_color,
-        2,
-        cv2.LINE_AA,
+def has_arrow_head(profile):
+    """左側の先端、幅広い矢じり、右側の一定幅の軸を確認する。"""
+    width = len(profile)
+    tip = median(profile[int(width * 0.04):int(width * 0.12)])
+    head = max(profile[int(width * 0.15):int(width * 0.48)])
+    shaft = profile[int(width * 0.60):int(width * 0.93)]
+    tail = median(shaft)
+    return (
+        head > 0
+        and tip <= head * 0.62
+        and head >= max(profile) * 0.88
+        and head * 0.18 <= tail <= head * 0.78
+        and max(shaft) - min(shaft) <= head * 0.32
     )
 
 
-class CameraSignNode(Node):
-    """カメラ映像のリアルタイム表示と黒い矢印・ひし形認識を行うノード"""
+def detect_sign(frame):
+    """白地に黒い矢印またはひし形を探す。"""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    gray = cv2.GaussianBlur(gray, (5, 5), 0)
+    _, mask = cv2.threshold(
+        gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU
+    )
+    # 手描きの塗りに残った細かい隙間をつないでから輪郭を取る。
+    size = max(3, min(15, (min(gray.shape) // 65) | 1))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    height, width = gray.shape
 
-    def __init__(self) -> None:
-        super().__init__("image_subscriber")
+    for contour in sorted(contours, key=cv2.contourArea, reverse=True):
+        area = cv2.contourArea(contour)
+        if not 0.001 * height * width <= area <= 0.50 * height * width:
+            continue
+        x, y, w, h = cv2.boundingRect(contour)
+        if min(w, h) < 12 or x == 0 or y == 0 or x + w == width or y + h == height:
+            continue
 
-        self.declare_parameter("image_topic", "/image_raw")
-        self.declare_parameter("sign_topic", "/sign_direction")
-        self.declare_parameter("show_image", True)
-        self.declare_parameter("black_threshold", 100)
-        self.declare_parameter("min_contrast", 35.0)
+        perimeter = cv2.arcLength(contour, True)
+        polygon = cv2.approxPolyDP(contour, 0.018 * perimeter, True)
+        points = [
+            ((px - x) / (w - 1), (py - y) / (h - 1))
+            for px, py in polygon.reshape(-1, 2)
+        ]
+        left = [py for px, py in points if px < 0.12]
+        right = [py for px, py in points if px > 0.88]
+        box = (x, y, w, h)
 
-        image_topic = str(self.get_parameter("image_topic").value)
-        sign_topic = str(self.get_parameter("sign_topic").value)
-        self.show_image = bool(self.get_parameter("show_image").value)
-        black_threshold = int(self.get_parameter("black_threshold").value)
-        min_contrast = float(self.get_parameter("min_contrast").value)
+        if w >= 1.15 * h:
+            silhouette = mask[y:y + h, x:x + w].copy()
+            silhouette.fill(0)
+            cv2.drawContours(
+                silhouette, [contour], -1, 255, cv2.FILLED, offset=(-x, -y)
+            )
+            profile = (silhouette != 0).sum(axis=0).tolist()
+            left_arrow = has_arrow_head(profile)
+            right_arrow = has_arrow_head(profile[::-1])
+            if left_arrow != right_arrow:
+                return ('LEFT' if left_arrow else 'RIGHT'), box
 
+        if len(points) == 4 and cv2.isContourConvex(polygon) and 0.65 <= w / h <= 1.55:
+            top = min(points, key=lambda p: p[1])
+            bottom = max(points, key=lambda p: p[1])
+            if (
+                len(left) == len(right) == 1
+                and all(0.25 <= v <= 0.75 for v in (left[0], right[0], top[0], bottom[0]))
+            ):
+                return 'DIAMOND', box
+
+    return 'NONE', None
+
+
+class CameraSigns(Node):
+    def __init__(self):
+        super().__init__('camera_signs')
+        self.topic = self.declare_parameter('image_topic', '/image_raw').value
+        self.show_image = self.declare_parameter('show_image', False).value
         self.bridge = CvBridge()
-        self.detector = BlackSignDetector(
-            black_threshold=black_threshold,
-            min_contrast=min_contrast,
+        self.last_frame = None
+        self.publisher = self.create_publisher(String, '/sign_direction', 10)
+        self.subscription = self.create_subscription(
+            Image, self.topic, self.on_image, qos_profile_sensor_data
         )
+        self.watchdog = self.create_timer(2.0, self.check_input)
+        self.get_logger().info(f'{self.topic} → /sign_direction')
 
-        self.sign_pub = self.create_publisher(String, sign_topic, 10)
-        self.image_sub = self.create_subscription(
-            Image,
-            image_topic,
-            self.image_callback,
-            10,
-        )
-        self.get_logger().info(
-            f"CameraSignNode started (image={image_topic}, sign={sign_topic}, "
-            f"black_threshold={black_threshold})"
-        )
+    def check_input(self):
+        now = self.get_clock().now()
+        if self.last_frame is None or (now - self.last_frame).nanoseconds > 2_000_000_000:
+            self.get_logger().warning(f'{self.topic} の画像が届いていません')
 
-    def image_callback(self, msg: Image) -> None:
+    def on_image(self, msg):
+        self.last_frame = self.get_clock().now()
         try:
-            cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
-        except CvBridgeError as exc:
-            self.get_logger().error(f"Failed to convert image: {exc}")
+            frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+        except (CvBridgeError, cv2.error) as error:
+            self.get_logger().error(f'画像変換エラー ({msg.encoding}): {error}',
+                                    throttle_duration_sec=2.0)
+            self.publisher.publish(String(data='NONE'))
             return
 
-        label = "NONE"
-        box = None
-        vertices = None
-        try:
-            label, box, vertices = self.detector.detect(cv_image)
-        except Exception as exc:
-            self.get_logger().warning(
-                f"Detection error: {exc}", throttle_duration_sec=2.0
-            )
-
-        out = String()
-        out.data = label
-        self.sign_pub.publish(out)
-
+        label, box = detect_sign(frame)
+        self.publisher.publish(String(data=label))
+        self.get_logger().info(
+            f'画像受信 {msg.width}x{msg.height} / 判定 {label}',
+            throttle_duration_sec=1.0
+        )
         if self.show_image:
-            if box is not None and vertices is not None:
-                draw_dotted_outline(cv_image, vertices, label, box)
-
-            text_color = (0, 255, 0) if label != "NONE" else (200, 200, 200)
-            cv2.putText(
-                cv_image,
-                f"SIGN: {label}",
-                (15, 32),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.85,
-                text_color,
-                2,
-                cv2.LINE_AA,
-            )
-            cv2.imshow("Cam Image Raw", cv_image)
+            display = frame.copy()
+            if box:
+                x, y, w, h = box
+                cv2.rectangle(display, (x, y), (x + w, y + h), (0, 255, 0), 2)
+            cv2.putText(display, label, (12, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.8, (0, 255, 0), 2)
+            cv2.imshow('Camera Signs', display)
             cv2.waitKey(1)
 
 
-def main(args=None) -> None:
-    rclpy.init(args=args)
-    node = CameraSignNode()
+def main():
+    rclpy.init()
+    node = CameraSigns()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
@@ -306,9 +140,8 @@ def main(args=None) -> None:
         if node.show_image:
             cv2.destroyAllWindows()
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
