@@ -167,9 +167,9 @@ class MotionControllerNode(Node):
 
         # 距離しきい値（ロボット前端・側面からの距離 [m]）
         self.declare_parameter("slowdown_start_distance", 0.45)
-        self.declare_parameter("turn_trigger_distance", 0.06)   # 前端6cm（中心約15.7cm = 30cm角の中央）
+        self.declare_parameter("turn_trigger_distance", 0.15)   # 左右確定時の旋回準備距離
         self.declare_parameter("goal_stop_distance", 0.10)      # ひし形標識の壁の手前10cmで停止
-        self.declare_parameter("emergency_stop_distance", 0.04)
+        self.declare_parameter("emergency_stop_distance", 0.12)  # 左右未確定時の停止距離
         self.declare_parameter("corridor_wall_max_dist", 0.20)  # 通路の壁とみなす側面からの最大距離
         self.declare_parameter("side_center_deadband", 0.008)   # 振動防止用の不感帯 (8mm)
 
@@ -417,22 +417,19 @@ class MotionControllerNode(Node):
         cmd = Twist()
 
         if self.state == MotionState.CRUISE_STRAIGHT:
+            has_turn_direction = self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT)
+            stop_distance = (
+                self.turn_trigger_distance if has_turn_direction else self.emergency_stop_distance
+            )
             if self._pending_sign == SignCommand.GOAL:
                 self._transition(MotionState.APPROACH_GOAL)
-            elif d_front <= self.turn_trigger_distance:
-                if self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT):
+            elif d_front <= stop_distance:
+                if has_turn_direction:
                     self._prepare_turn(self._pending_sign)
                 else:
                     self._transition(MotionState.WAIT_SIGN_AT_WALL)
-            elif d_front <= self.emergency_stop_distance:
-                self.get_logger().warning(
-                    f"Emergency close wall ({d_front:.3f}m); waiting for command."
-                )
-                self._transition(MotionState.WAIT_SIGN_AT_WALL)
             else:
-                cmd.linear.x = self._compute_forward_speed(
-                    d_front, self.turn_trigger_distance
-                )
+                cmd.linear.x = self._compute_forward_speed(d_front, stop_distance)
                 cmd.angular.z = self._compute_centering_angular(d_left, d_right)
 
         elif self.state == MotionState.WAIT_SIGN_AT_WALL:
