@@ -30,7 +30,7 @@ motion_controller:
     # 3. 距離しきい値（ロボット前端・側面からの距離 [m]）
     # ---------------------------------------------------------
     slowdown_start_distance: 0.45       # 正面壁が 45 cm 以内に近づいたら減速開始
-    turn_trigger_distance: 0.06         # 前端 6 cm（中心約 15.7 cm = 30cm角の中央で旋回）
+    turn_trigger_distance: 0.10        # 前端 6 cm（中心約 15.7 cm = 30cm角の中央で旋回）
     goal_stop_distance: 0.10            # ひし形標識の壁の手前 10 cm で停止
     emergency_stop_distance: 0.04
     corridor_wall_max_dist: 0.20        # 通路の壁とみなす側面からの最大距離
