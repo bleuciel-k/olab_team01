@@ -24,8 +24,6 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Float32, String
 
-from camera_qos import latest_qos
-
 
 class SignCommand(Enum):
     """カメラノードから受信する正規化済みの方向・停止コマンド"""
@@ -115,7 +113,7 @@ class MotionControllerNode(Node):
 
         # 方向サブスクライバー設定（カメラノードから受信）
         self.sign_sub = self.create_subscription(
-            String, self.sign_topic, self._sign_callback, latest_qos()
+            String, self.sign_topic, self._sign_callback, 10
         )
 
         # オドメトリサブスクライバー設定（正確な90度旋回のため）
@@ -127,7 +125,6 @@ class MotionControllerNode(Node):
         self._raw_front: Optional[float] = None
         self._raw_left: Optional[float] = None
         self._raw_right: Optional[float] = None
-        self._last_camera_time = None
         self._last_front_time = None
         self._last_left_time = None
         self._last_right_time = None
@@ -170,9 +167,9 @@ class MotionControllerNode(Node):
 
         # 距離しきい値（ロボット前端・側面からの距離 [m]）
         self.declare_parameter("slowdown_start_distance", 0.45)
-        self.declare_parameter("turn_trigger_distance", 0.15)   # 左右確定時の旋回準備距離
+        self.declare_parameter("turn_trigger_distance", 0.06)   # 前端6cm（中心約15.7cm = 30cm角の中央）
         self.declare_parameter("goal_stop_distance", 0.10)      # ひし形標識の壁の手前10cmで停止
-        self.declare_parameter("emergency_stop_distance", 0.12)  # 左右未確定時の停止距離
+        self.declare_parameter("emergency_stop_distance", 0.04)
         self.declare_parameter("corridor_wall_max_dist", 0.20)  # 通路の壁とみなす側面からの最大距離
         self.declare_parameter("side_center_deadband", 0.008)   # 振動防止用の不感帯 (8mm)
 
@@ -198,7 +195,6 @@ class MotionControllerNode(Node):
         self.declare_parameter("pre_turn_pause_sec", 0.15)
         self.declare_parameter("post_turn_settle_sec", 0.25)
         self.declare_parameter("wait_sign_timeout_sec", 1.5)
-        self.declare_parameter("camera_timeout_sec", 0.5)
         self.declare_parameter("sensor_timeout_sec", 1.0)
         self.declare_parameter("require_front_distance", False)
         self.declare_parameter("treat_nan_front_as_clear", True)
@@ -249,7 +245,6 @@ class MotionControllerNode(Node):
         self.pre_turn_pause_sec = float(gp("pre_turn_pause_sec"))
         self.post_turn_settle_sec = float(gp("post_turn_settle_sec"))
         self.wait_sign_timeout_sec = float(gp("wait_sign_timeout_sec"))
-        self.camera_timeout_sec = float(gp("camera_timeout_sec"))
         self.sensor_timeout_sec = float(gp("sensor_timeout_sec"))
         self.require_front_distance = bool(gp("require_front_distance"))
         self.treat_nan_front_as_clear = bool(gp("treat_nan_front_as_clear"))
@@ -285,19 +280,7 @@ class MotionControllerNode(Node):
         self._last_left_time = now
         self._last_right_time = now
 
-    def _camera_ready(self, now) -> bool:
-        if self._last_camera_time is None:
-            return False
-        age = (now - self._last_camera_time).nanoseconds * 1e-9
-        return 0 <= age <= self.camera_timeout_sec
-
     def _sign_callback(self, msg: String) -> None:
-        now = self.get_clock().now()
-        if not self._camera_ready(now):
-            self._sign_history.clear()
-            if self.state == MotionState.WAIT_SIGN_AT_WALL:
-                self._state_enter_time = now
-        self._last_camera_time = now
         if self.state in (
             MotionState.PRE_TURN_PAUSE,
             MotionState.TURNING,
@@ -399,15 +382,6 @@ class MotionControllerNode(Node):
             return
 
         now = self.get_clock().now()
-        if self.state in (
-            MotionState.CRUISE_STRAIGHT,
-            MotionState.WAIT_SIGN_AT_WALL,
-            MotionState.APPROACH_GOAL,
-        ) and not self._camera_ready(now):
-            self.stop_robot()
-            self.get_logger().warning("Waiting for camera frames...", throttle_duration_sec=2.0)
-            return
-
         front_msg_fresh = (
             self._last_front_time is not None
             and (now - self._last_front_time).nanoseconds * 1e-9 <= self.sensor_timeout_sec
@@ -443,27 +417,30 @@ class MotionControllerNode(Node):
         cmd = Twist()
 
         if self.state == MotionState.CRUISE_STRAIGHT:
-            has_turn_direction = self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT)
-            stop_distance = (
-                self.turn_trigger_distance if has_turn_direction else self.emergency_stop_distance
-            )
             if self._pending_sign == SignCommand.GOAL:
                 self._transition(MotionState.APPROACH_GOAL)
-            elif d_front <= stop_distance:
-                if has_turn_direction:
+            elif d_front <= self.turn_trigger_distance:
+                if self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT):
                     self._prepare_turn(self._pending_sign)
                 else:
                     self._transition(MotionState.WAIT_SIGN_AT_WALL)
+            elif d_front <= self.emergency_stop_distance:
+                self.get_logger().warning(
+                    f"Emergency close wall ({d_front:.3f}m); waiting for command."
+                )
+                self._transition(MotionState.WAIT_SIGN_AT_WALL)
             else:
-                cmd.linear.x = self._compute_forward_speed(d_front, stop_distance)
+                cmd.linear.x = self._compute_forward_speed(
+                    d_front, self.turn_trigger_distance
+                )
                 cmd.angular.z = self._compute_centering_angular(d_left, d_right)
 
         elif self.state == MotionState.WAIT_SIGN_AT_WALL:
             if self._pending_sign == SignCommand.GOAL:
                 self._transition(MotionState.APPROACH_GOAL)
             elif self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT):
-                self._transition(MotionState.CRUISE_STRAIGHT)
-            elif 0 < self.wait_sign_timeout_sec <= self._elapsed_in_state():
+                self._prepare_turn(self._pending_sign)
+            elif self._elapsed_in_state() >= self.wait_sign_timeout_sec:
                 if self.lidar_fallback_on_unknown_wall and (
                     d_left is not None or d_right is not None
                 ):
