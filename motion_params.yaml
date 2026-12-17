@@ -30,9 +30,9 @@ motion_controller:
     # 3. 距離しきい値（ロボット前端・側面からの距離 [m]）
     # ---------------------------------------------------------
     slowdown_start_distance: 0.45       # 正面壁が 45 cm 以内に近づいたら減速開始
-    turn_trigger_distance: 0.13        # 前端 6 cm（中心約 15.7 cm = 30cm角の中央で旋回）
+    turn_trigger_distance: 0.15         # 左右確定時は正面壁の手前 15 cm で旋回を準備
     goal_stop_distance: 0.10            # ひし形標識の壁の手前 10 cm で停止
-    emergency_stop_distance: 0.04
+    emergency_stop_distance: 0.30       # 左右未確定時は正面壁の手前 30 cm で停止して待機
     corridor_wall_max_dist: 0.20        # 通路の壁とみなす側面からの最大距離
     side_center_deadband: 0.008         # ふらつき防止用の不感帯 (8 mm)
 
@@ -61,8 +61,9 @@ motion_controller:
     sign_confirm_count: 2
     pre_turn_pause_sec: 0.15
     post_turn_settle_sec: 0.25
-    wait_sign_timeout_sec: 1.5
-    sensor_timeout_sec: 1.0
-    require_front_distance: false       # 壁なしテスト用: false なら距離未受信でも走行（迷路本番は true 推奨）
-    treat_nan_front_as_clear: true      # 正面距離が NaN（壁なし）のとき前方クリア(10m)として走行
+    wait_sign_timeout_sec: 0.0          # 0: 停止したまま標識の確定を待つ
+    camera_timeout_sec: 0.5            # 正常に処理した画像が途切れたら前進停止
+    sensor_timeout_sec: 0.5
+    require_front_distance: true       # 壁なしテスト用: false なら距離未受信でも走行（迷路本番は true 推奨）
+    treat_nan_front_as_clear: false     # 測距不能時は停止
     lidar_fallback_on_unknown_wall: false
