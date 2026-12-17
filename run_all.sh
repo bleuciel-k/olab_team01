@@ -1,17 +1,39 @@
 #!/usr/bin/env bash
-# 4つのファイル (wall_distance_node.py, cam_sample.py, motion_controller.py + motion_params.yaml)
+# ラズベリーパイでは sh run_rover.sh、操作用PCでは bash run_all.sh
 # を1つのコマンドで同時起動し、Ctrl+C または `bash run_all.sh stop` で確実に停止するランチャースクリプト
 
 set -u
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-1}"
+
+if [ "${1:-}" = "usb-check" ]; then
+  if command -v lsusb >/dev/null; then
+    lsusb -t
+  fi
+  if command -v vcgencmd >/dev/null; then
+    vcgencmd get_throttled
+  fi
+  set -o pipefail
+  dmesg | grep -Ei 'usb.*(disconnect|reset|error|bandwidth)|under.?voltage|over.?current|uvcvideo|no space left'
+  result=("${PIPESTATUS[@]}")
+  if [ "${result[0]}" -ne 0 ]; then
+    echo 'ラズベリーパイでカーネルログを確認してください（sudo dmesg）。' >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# ROS 2 Jazzy 環境が未読み込みであれば読み込む
-if [ -f /opt/ros/jazzy/setup.bash ]; then
-  # shellcheck disable=SC1091
-  set +u
-  source /opt/ros/jazzy/setup.bash
-  set -u
+# ドライバーとは別のシェルでも ROS 2 の環境を読み込む。
+if ! command -v ros2 >/dev/null; then
+  for distro in "${ROS_DISTRO:-jazzy}" humble; do
+    if [ -f "/opt/ros/$distro/setup.bash" ]; then
+      set +u
+      source "/opt/ros/$distro/setup.bash"
+      set -u
+      break
+    fi
+  done
 fi
 
 send_stop_cmd() {
@@ -34,7 +56,13 @@ if [ "${1:-}" = "stop" ]; then
   exit 0
 fi
 
+if ! command -v ros2 >/dev/null; then
+  echo "[run_all] ROS 2 が見つかりません。ROS 2 の環境を読み込んでください。" >&2
+  exit 1
+fi
+
 PIDS=()
+NAMES=()
 CLEANED_UP=0
 
 cleanup() {
@@ -64,23 +92,118 @@ cleanup() {
   echo "[run_all] 全ノードを停止しました。"
 }
 
-trap cleanup INT TERM EXIT
+start_camera() {
+  local prefix
+  prefix=$(ros2 pkg prefix camera_ros) || exit 1
+  exec "$prefix/lib/camera_ros/camera_node" --ros-args \
+    -r __node:=camera -p width:=320 -p height:=240 \
+    -p 'FrameDurationLimits:=[100000,100000]' -p jpeg_quality:=75 \
+    -p qos_overrides./camera/image_raw.publisher.reliability:=best_effort \
+    -p qos_overrides./camera/image_raw.publisher.history:=keep_last \
+    -p qos_overrides./camera/image_raw.publisher.depth:=1 \
+    -p qos_overrides./camera/image_raw/compressed.publisher.reliability:=best_effort \
+    -p qos_overrides./camera/image_raw/compressed.publisher.history:=keep_last \
+    -p qos_overrides./camera/image_raw/compressed.publisher.depth:=1
+}
 
-echo "[run_all] 1/3 wall_distance_node.py を起動します..."
-python3 "$SCRIPT_DIR/wall_distance_node.py" &
-PIDS+=($!)
+if [ "${1:-}" = "camera" ]; then
+  start_camera
+fi
 
-echo "[run_all] 2/3 cam_sample.py を起動します..."
-python3 "$SCRIPT_DIR/cam_sample.py" --ros-args -p show_image:=true &
-PIDS+=($!)
+mode=${1:-}
+if [ "$mode" = "local" ] || [ "$mode" = "sensors" ]; then
+  shift
+fi
 
-# センサー・カメラノードの起動を少し待ってから移動制御ノードを起動する
-sleep 1
+start_sensors() {
+  if ! python3 -c 'import rclpy, cv2, cv_bridge, sensor_msgs.msg, std_msgs.msg'; then
+    echo "[run_all] Python モジュールの読み込みに失敗しました。ROS 2 と OpenCV の環境を確認してください。" >&2
+    exit 1
+  fi
 
-echo "[run_all] 3/3 motion_controller.py (motion_params.yaml) を起動します..."
-python3 "$SCRIPT_DIR/motion_controller.py" \
-  --ros-args --params-file "$SCRIPT_DIR/motion_params.yaml" "$@" &
-PIDS+=($!)
+  # Check publishers only. A waiting subscriber also appears in ros2 topic list.
+  if [ -z "${IMAGE_TOPIC:-}" ]; then
+    echo "[run_all] カメラのトピックを確認しています..."
+    IMAGE_TOPIC=$(python3 - <<'PY'
+import time
+import rclpy
 
-echo "[run_all] すべて起動しました。停止するには Ctrl+C または別ターミナルで 'bash run_all.sh stop' を実行してください。"
-wait
+rclpy.init()
+node = rclpy.create_node('maze_camera_discovery')
+try:
+    time.sleep(2)
+    for topic in ('/image_raw', '/camera/image_raw',
+                  '/image_raw/compressed', '/camera/image_raw/compressed'):
+        if node.count_publishers(topic):
+            print(topic)
+            break
+finally:
+    node.destroy_node()
+    rclpy.shutdown()
+PY
+    ) || exit 1
+  fi
+
+  trap cleanup EXIT
+  trap 'exit 0' INT TERM
+  if [ -z "$IMAGE_TOPIC" ]; then
+    if ros2 pkg prefix camera_ros >/dev/null 2>&1; then
+      IMAGE_TOPIC=/camera/image_raw
+      echo "[run_all] camera_ros ドライバーを起動します。"
+      start_camera &
+      PIDS+=($!)
+      NAMES+=(camera_ros)
+    else
+      IMAGE_TOPIC=/image_raw
+      echo "[run_all] camera_ros が見つからないため、/image_raw の配信を待ちます。" >&2
+    fi
+  fi
+  echo "[run_all] カメラ入力は $IMAGE_TOPIC です。"
+
+  use_tf=true
+  if [ -n "${FRONT_ANGLE_DEG:-}" ]; then
+    use_tf=false
+  fi
+  echo "[run_all] 正面距離の測定を開始します。"
+  python3 "$SCRIPT_DIR/wall_distance_node.py" --ros-args \
+    -p "front_angle_deg:=${FRONT_ANGLE_DEG:-90}" -p "use_tf:=$use_tf" &
+  PIDS+=($!)
+  NAMES+=(wall_distance_node.py)
+
+  echo "[run_all] cam_sample.py を起動します..."
+  python3 "$SCRIPT_DIR/cam_sample.py" --ros-args \
+    -p "image_topic:=$IMAGE_TOPIC" -p "show_image:=${SHOW_IMAGE:-false}" \
+    -p "usb_timing:=${USB_TIMING:-false}" &
+  PIDS+=($!)
+  NAMES+=(cam_sample.py)
+
+}
+
+if [ "$mode" = "sensors" ] || [ "$mode" = "local" ] || [ -n "${IMAGE_TOPIC:-}" ]; then
+  start_sensors
+else
+  echo "[run_all] ラズベリーパイで sh run_rover.sh を実行してください。"
+  echo "[run_all] /sign_direction と /dist_front の配信を待ちます。"
+fi
+
+if [ "$mode" != "sensors" ]; then
+  echo "[run_all] motion_controller.py (motion_params.yaml) を起動します..."
+  python3 "$SCRIPT_DIR/motion_controller.py" \
+    --ros-args --params-file "$SCRIPT_DIR/motion_params.yaml" "$@" &
+  PIDS+=($!)
+  NAMES+=(motion_controller.py)
+  trap cleanup EXIT
+  trap 'exit 0' INT TERM
+fi
+echo "[run_all] 停止するには Ctrl+C または bash run_all.sh stop を実行してください。"
+while true; do
+  for index in "${!PIDS[@]}"; do
+    if ! kill -0 "${PIDS[$index]}" 2>/dev/null; then
+      wait "${PIDS[$index]}"
+      result=$?
+      echo "[run_all] ${NAMES[$index]} が終了しました（終了コード ${result}）。走行を停止します。" >&2
+      exit "$result"
+    fi
+  done
+  sleep 0.2
+done

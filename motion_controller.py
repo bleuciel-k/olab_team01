@@ -24,6 +24,8 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Float32, String
 
+from camera_qos import latest_qos
+
 
 class SignCommand(Enum):
     """カメラノードから受信する正規化済みの方向・停止コマンド"""
@@ -45,6 +47,24 @@ class MotionState(Enum):
     POST_TURN_SETTLE = "POST_TURN_SETTLE"
     GOAL_REACHED = "GOAL_REACHED"
     ERROR_STOP = "ERROR_STOP"
+
+
+STATE_NAMES = {
+    MotionState.CRUISE_STRAIGHT: "直進",
+    MotionState.WAIT_SIGN_AT_WALL: "標識待ち",
+    MotionState.APPROACH_GOAL: "ゴールに接近中",
+    MotionState.PRE_TURN_PAUSE: "旋回前の停止",
+    MotionState.TURNING: "旋回中",
+    MotionState.POST_TURN_SETTLE: "旋回後の停止",
+    MotionState.GOAL_REACHED: "ゴール到着",
+    MotionState.ERROR_STOP: "異常停止",
+}
+SIGN_NAMES = {
+    SignCommand.NONE: "なし",
+    SignCommand.LEFT: "左",
+    SignCommand.RIGHT: "右",
+    SignCommand.GOAL: "ゴール",
+}
 
 
 def normalize_angle(angle_rad: float) -> float:
@@ -96,7 +116,7 @@ class MotionControllerNode(Node):
                 Float32,
                 self.dist_front_topic,
                 self._dist_front_callback,
-                qos_profile_sensor_data,
+                latest_qos(),
             )
             self.dist_left_sub = self.create_subscription(
                 Float32,
@@ -113,7 +133,7 @@ class MotionControllerNode(Node):
 
         # 方向サブスクライバー設定（カメラノードから受信）
         self.sign_sub = self.create_subscription(
-            String, self.sign_topic, self._sign_callback, 10
+            String, self.sign_topic, self._sign_callback, latest_qos()
         )
 
         # オドメトリサブスクライバー設定（正確な90度旋回のため）
@@ -125,6 +145,7 @@ class MotionControllerNode(Node):
         self._raw_front: Optional[float] = None
         self._raw_left: Optional[float] = None
         self._raw_right: Optional[float] = None
+        self._last_camera_time = None
         self._last_front_time = None
         self._last_left_time = None
         self._last_right_time = None
@@ -142,9 +163,9 @@ class MotionControllerNode(Node):
 
         self.control_timer = self.create_timer(1.0 / self.control_hz, self._control_loop)
         self.get_logger().info(
-            f"MotionController started (corridor={self.corridor_width:.2f}m, "
-            f"dist_mode={self.distance_input_mode}, sign_topic={self.sign_topic}, "
-            f"cmd_vel={self.cmd_vel_topic})"
+            f"走行制御を開始しました（通路幅 {self.corridor_width:.2f}m, "
+            f"標識入力 {self.sign_topic}, "
+            f"速度出力 {self.cmd_vel_topic}）"
         )
 
     def _declare_parameters(self) -> None:
@@ -167,9 +188,9 @@ class MotionControllerNode(Node):
 
         # 距離しきい値（ロボット前端・側面からの距離 [m]）
         self.declare_parameter("slowdown_start_distance", 0.45)
-        self.declare_parameter("turn_trigger_distance", 0.06)   # 前端6cm（中心約15.7cm = 30cm角の中央）
+        self.declare_parameter("turn_trigger_distance", 0.15)   # 左右確定時の旋回準備距離
         self.declare_parameter("goal_stop_distance", 0.10)      # ひし形標識の壁の手前10cmで停止
-        self.declare_parameter("emergency_stop_distance", 0.04)
+        self.declare_parameter("emergency_stop_distance", 0.12)  # 左右未確定時の停止距離
         self.declare_parameter("corridor_wall_max_dist", 0.20)  # 通路の壁とみなす側面からの最大距離
         self.declare_parameter("side_center_deadband", 0.008)   # 振動防止用の不感帯 (8mm)
 
@@ -195,9 +216,10 @@ class MotionControllerNode(Node):
         self.declare_parameter("pre_turn_pause_sec", 0.15)
         self.declare_parameter("post_turn_settle_sec", 0.25)
         self.declare_parameter("wait_sign_timeout_sec", 1.5)
+        self.declare_parameter("camera_timeout_sec", 0.5)
         self.declare_parameter("sensor_timeout_sec", 1.0)
-        self.declare_parameter("require_front_distance", False)
-        self.declare_parameter("treat_nan_front_as_clear", True)
+        self.declare_parameter("require_front_distance", True)
+        self.declare_parameter("treat_nan_front_as_clear", False)
         self.declare_parameter("lidar_fallback_on_unknown_wall", False)
 
     def _load_parameters(self) -> None:
@@ -245,6 +267,7 @@ class MotionControllerNode(Node):
         self.pre_turn_pause_sec = float(gp("pre_turn_pause_sec"))
         self.post_turn_settle_sec = float(gp("post_turn_settle_sec"))
         self.wait_sign_timeout_sec = float(gp("wait_sign_timeout_sec"))
+        self.camera_timeout_sec = float(gp("camera_timeout_sec"))
         self.sensor_timeout_sec = float(gp("sensor_timeout_sec"))
         self.require_front_distance = bool(gp("require_front_distance"))
         self.treat_nan_front_as_clear = bool(gp("treat_nan_front_as_clear"))
@@ -280,7 +303,19 @@ class MotionControllerNode(Node):
         self._last_left_time = now
         self._last_right_time = now
 
+    def _camera_ready(self, now) -> bool:
+        if self._last_camera_time is None:
+            return False
+        age = (now - self._last_camera_time).nanoseconds * 1e-9
+        return 0 <= age <= self.camera_timeout_sec
+
     def _sign_callback(self, msg: String) -> None:
+        now = self.get_clock().now()
+        if not self._camera_ready(now):
+            self._sign_history.clear()
+            if self.state == MotionState.WAIT_SIGN_AT_WALL:
+                self._state_enter_time = now
+        self._last_camera_time = now
         if self.state in (
             MotionState.PRE_TURN_PAUSE,
             MotionState.TURNING,
@@ -296,7 +331,7 @@ class MotionControllerNode(Node):
             if sum(1 for s in self._sign_history if s == candidate) >= self.sign_confirm_count:
                 if candidate != self._pending_sign:
                     self._pending_sign = candidate
-                    self.get_logger().info(f"Confirmed camera command: {candidate.value}")
+                    self.get_logger().info(f"標識を確定しました（{SIGN_NAMES[candidate]}）")
                 break
 
     def _odom_callback(self, msg: Odometry) -> None:
@@ -308,7 +343,7 @@ class MotionControllerNode(Node):
     # ------------------------------------------------------------------
     def _transition(self, new_state: MotionState) -> None:
         if new_state != self.state:
-            self.get_logger().info(f"State: {self.state.value} -> {new_state.value}")
+            self.get_logger().info(f"走行状態　{STATE_NAMES[self.state]} → {STATE_NAMES[new_state]}")
             self.state = new_state
             self._state_enter_time = self.get_clock().now()
 
@@ -331,7 +366,7 @@ class MotionControllerNode(Node):
         else:
             self._turn_target_yaw = None
             self._turn_duration_sec = abs(delta) / max(0.1, self.fallback_turn_speed)
-            self.get_logger().warning("Odometry unavailable; using timed fallback turn.")
+            self.get_logger().warning("オドメトリが取得できないため、時間を基準に旋回します。")
         self._transition(MotionState.TURNING)
 
     def _compute_forward_speed(self, d_front: float, stop_dist: float) -> float:
@@ -382,9 +417,29 @@ class MotionControllerNode(Node):
             return
 
         now = self.get_clock().now()
+        if self.state in (
+            MotionState.CRUISE_STRAIGHT,
+            MotionState.WAIT_SIGN_AT_WALL,
+            MotionState.APPROACH_GOAL,
+        ) and not self._camera_ready(now):
+            self.stop_robot()
+            if self.count_publishers(self.sign_topic) == 0:
+                self.get_logger().warning(
+                    f"{self.sign_topic} の配信元が見つかりません。"
+                    "ラズベリーパイのセンサー起動ログと ROS_DOMAIN_ID を確認してください。",
+                    throttle_duration_sec=2.0,
+                )
+            else:
+                self.get_logger().warning(
+                    f"{self.sign_topic} の配信元は検出済みですが、"
+                    f"{self.camera_timeout_sec:.2f} 秒以内の画像処理結果がありません。",
+                    throttle_duration_sec=2.0,
+                )
+            return
+
         front_msg_fresh = (
             self._last_front_time is not None
-            and (now - self._last_front_time).nanoseconds * 1e-9 <= self.sensor_timeout_sec
+            and 0 <= (now - self._last_front_time).nanoseconds * 1e-9 <= self.sensor_timeout_sec
         )
         if front_msg_fresh and self._raw_front is not None:
             d_front = max(0.0, self._raw_front - self.lidar_to_front_offset)
@@ -396,7 +451,7 @@ class MotionControllerNode(Node):
         else:
             self.stop_robot()
             self.get_logger().warning(
-                "Waiting for valid front distance data...", throttle_duration_sec=2.0
+                "有効な正面距離の受信を待っています。", throttle_duration_sec=2.0
             )
             return
         d_left = (
@@ -417,30 +472,27 @@ class MotionControllerNode(Node):
         cmd = Twist()
 
         if self.state == MotionState.CRUISE_STRAIGHT:
+            has_turn_direction = self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT)
+            stop_distance = (
+                self.turn_trigger_distance if has_turn_direction else self.emergency_stop_distance
+            )
             if self._pending_sign == SignCommand.GOAL:
                 self._transition(MotionState.APPROACH_GOAL)
-            elif d_front <= self.turn_trigger_distance:
-                if self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT):
+            elif d_front <= stop_distance:
+                if has_turn_direction:
                     self._prepare_turn(self._pending_sign)
                 else:
                     self._transition(MotionState.WAIT_SIGN_AT_WALL)
-            elif d_front <= self.emergency_stop_distance:
-                self.get_logger().warning(
-                    f"Emergency close wall ({d_front:.3f}m); waiting for command."
-                )
-                self._transition(MotionState.WAIT_SIGN_AT_WALL)
             else:
-                cmd.linear.x = self._compute_forward_speed(
-                    d_front, self.turn_trigger_distance
-                )
+                cmd.linear.x = self._compute_forward_speed(d_front, stop_distance)
                 cmd.angular.z = self._compute_centering_angular(d_left, d_right)
 
         elif self.state == MotionState.WAIT_SIGN_AT_WALL:
             if self._pending_sign == SignCommand.GOAL:
                 self._transition(MotionState.APPROACH_GOAL)
             elif self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT):
-                self._prepare_turn(self._pending_sign)
-            elif self._elapsed_in_state() >= self.wait_sign_timeout_sec:
+                self._transition(MotionState.CRUISE_STRAIGHT)
+            elif 0 < self.wait_sign_timeout_sec <= self._elapsed_in_state():
                 if self.lidar_fallback_on_unknown_wall and (
                     d_left is not None or d_right is not None
                 ):
@@ -448,18 +500,18 @@ class MotionControllerNode(Node):
                     right_val = d_right if d_right is not None else 0.0
                     fallback = SignCommand.LEFT if left_val >= right_val else SignCommand.RIGHT
                     self.get_logger().warning(
-                        f"No camera command at wall; fallback turn {fallback.value}."
+                        f"標識を確認できないため、距離に基づいて{SIGN_NAMES[fallback]}に旋回します。"
                     )
                     self._prepare_turn(fallback)
                 else:
-                    self.get_logger().error("No camera command received at front wall; stopping.")
+                    self.get_logger().error("壁の前で標識を確認できないため停止します。")
                     self._transition(MotionState.ERROR_STOP)
 
         elif self.state == MotionState.APPROACH_GOAL:
             if d_front <= self.goal_stop_distance:
                 self.stop_robot()
                 self.get_logger().info(
-                    f"GOAL REACHED! Stopped {d_front * 100.0:.1f} cm before front wall."
+                    f"ゴールに到着しました。壁の手前 {d_front * 100.0:.1f} cm で停止しました。"
                 )
                 self._transition(MotionState.GOAL_REACHED)
                 return
@@ -473,7 +525,7 @@ class MotionControllerNode(Node):
         elif self.state == MotionState.TURNING:
             elapsed = self._elapsed_in_state()
             if elapsed >= self.turn_timeout_sec:
-                self.get_logger().warning("Turn timeout reached; settling.")
+                self.get_logger().warning("旋回時間の上限に達したため、一時停止します。")
                 self._clear_sign_memory()
                 self._transition(MotionState.POST_TURN_SETTLE)
             elif self._turn_target_yaw is not None and self._current_yaw is not None:
@@ -508,13 +560,13 @@ class MotionControllerNode(Node):
         front_str = (
             f"{d_front * 100.0:.1f}cm"
             if (front_msg_fresh and self._raw_front is not None)
-            else "CLEAR(---)"
+            else "壁なし"
         )
         left_str = f"{d_left * 100.0:.1f}cm" if d_left is not None else "---"
         right_str = f"{d_right * 100.0:.1f}cm" if d_right is not None else "---"
         self.get_logger().info(
-            f"[{self.state.value}] front={front_str} left={left_str} right={right_str} | "
-            f"sign={self._pending_sign.value} | cmd=(v={cmd.linear.x:.2f}, w={cmd.angular.z:.2f})",
+            f"[{STATE_NAMES[self.state]}] 正面={front_str} 左={left_str} 右={right_str} | "
+            f"標識={SIGN_NAMES[self._pending_sign]} | 速度={cmd.linear.x:.2f} m/s 角速度={cmd.angular.z:.2f} rad/s",
             throttle_duration_sec=0.5,
         )
 
