@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# ラズベリーパイでは sh run_rover.sh、操作用PCでは bash run_all.sh
-# を1つのコマンドで同時起動し、Ctrl+C または `bash run_all.sh stop` で確実に停止するランチャースクリプト
+# 操作用PCで画像認識・距離計算・走行制御をまとめて起動する。
 
 set -u
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-1}"
@@ -110,9 +109,24 @@ if [ "${1:-}" = "camera" ]; then
   start_camera
 fi
 
-mode=${1:-}
-if [ "$mode" = "local" ] || [ "$mode" = "sensors" ]; then
-  shift
+mode=pc
+case "${1:-}" in
+  local|sensors|control)
+    mode=$1
+    shift
+    ;;
+esac
+
+# 旧版のセンサーノードがロボット側で動いていても判定を混在させない。
+camera_args=(--ros-args)
+lidar_args=(--ros-args)
+control_args=(--ros-args --params-file "$SCRIPT_DIR/motion_params.yaml")
+if [ "$mode" = "pc" ]; then
+  IMAGE_TOPIC=${IMAGE_TOPIC:-/image_raw/compressed}
+  camera_args+=(-r __node:=pc_camera_signs -r /sign_direction:=/olab_pc/sign_direction)
+  lidar_args+=(-r __node:=pc_front_distance -r /dist_front:=/olab_pc/dist_front)
+  control_args+=(-p sign_topic:=/olab_pc/sign_direction -p dist_front_topic:=/olab_pc/dist_front)
+  echo "[run_all] 操作用PCで画像認識・距離計算・走行制御を開始します。"
 fi
 
 start_sensors() {
@@ -165,13 +179,13 @@ PY
     use_tf=false
   fi
   echo "[run_all] 正面距離の測定を開始します。"
-  python3 "$SCRIPT_DIR/wall_distance_node.py" --ros-args \
+  python3 "$SCRIPT_DIR/wall_distance_node.py" "${lidar_args[@]}" \
     -p "front_angle_deg:=${FRONT_ANGLE_DEG:-90}" -p "use_tf:=$use_tf" &
   PIDS+=($!)
   NAMES+=(wall_distance_node.py)
 
   echo "[run_all] cam_sample.py を起動します..."
-  python3 "$SCRIPT_DIR/cam_sample.py" --ros-args \
+  python3 "$SCRIPT_DIR/cam_sample.py" "${camera_args[@]}" \
     -p "image_topic:=$IMAGE_TOPIC" -p "show_image:=${SHOW_IMAGE:-false}" \
     -p "usb_timing:=${USB_TIMING:-false}" &
   PIDS+=($!)
@@ -179,7 +193,7 @@ PY
 
 }
 
-if [ "$mode" = "sensors" ] || [ "$mode" = "local" ] || [ -n "${IMAGE_TOPIC:-}" ]; then
+if [ "$mode" != "control" ]; then
   start_sensors
 else
   echo "[run_all] ラズベリーパイで sh run_rover.sh を実行してください。"
@@ -188,8 +202,7 @@ fi
 
 if [ "$mode" != "sensors" ]; then
   echo "[run_all] motion_controller.py (motion_params.yaml) を起動します..."
-  python3 "$SCRIPT_DIR/motion_controller.py" \
-    --ros-args --params-file "$SCRIPT_DIR/motion_params.yaml" "$@" &
+  python3 "$SCRIPT_DIR/motion_controller.py" "${control_args[@]}" "$@" &
   PIDS+=($!)
   NAMES+=(motion_controller.py)
   trap cleanup EXIT
