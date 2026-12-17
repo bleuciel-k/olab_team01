@@ -24,6 +24,8 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Float32, String
 
+from camera_qos import latest_qos
+
 
 class SignCommand(Enum):
     """カメラノードから受信する正規化済みの方向・停止コマンド"""
@@ -113,7 +115,7 @@ class MotionControllerNode(Node):
 
         # 方向サブスクライバー設定（カメラノードから受信）
         self.sign_sub = self.create_subscription(
-            String, self.sign_topic, self._sign_callback, 10
+            String, self.sign_topic, self._sign_callback, latest_qos()
         )
 
         # オドメトリサブスクライバー設定（正確な90度旋回のため）
@@ -125,6 +127,7 @@ class MotionControllerNode(Node):
         self._raw_front: Optional[float] = None
         self._raw_left: Optional[float] = None
         self._raw_right: Optional[float] = None
+        self._last_camera_time = None
         self._last_front_time = None
         self._last_left_time = None
         self._last_right_time = None
@@ -195,6 +198,7 @@ class MotionControllerNode(Node):
         self.declare_parameter("pre_turn_pause_sec", 0.15)
         self.declare_parameter("post_turn_settle_sec", 0.25)
         self.declare_parameter("wait_sign_timeout_sec", 1.5)
+        self.declare_parameter("camera_timeout_sec", 0.5)
         self.declare_parameter("sensor_timeout_sec", 1.0)
         self.declare_parameter("require_front_distance", False)
         self.declare_parameter("treat_nan_front_as_clear", True)
@@ -245,6 +249,7 @@ class MotionControllerNode(Node):
         self.pre_turn_pause_sec = float(gp("pre_turn_pause_sec"))
         self.post_turn_settle_sec = float(gp("post_turn_settle_sec"))
         self.wait_sign_timeout_sec = float(gp("wait_sign_timeout_sec"))
+        self.camera_timeout_sec = float(gp("camera_timeout_sec"))
         self.sensor_timeout_sec = float(gp("sensor_timeout_sec"))
         self.require_front_distance = bool(gp("require_front_distance"))
         self.treat_nan_front_as_clear = bool(gp("treat_nan_front_as_clear"))
@@ -280,7 +285,19 @@ class MotionControllerNode(Node):
         self._last_left_time = now
         self._last_right_time = now
 
+    def _camera_ready(self, now) -> bool:
+        if self._last_camera_time is None:
+            return False
+        age = (now - self._last_camera_time).nanoseconds * 1e-9
+        return 0 <= age <= self.camera_timeout_sec
+
     def _sign_callback(self, msg: String) -> None:
+        now = self.get_clock().now()
+        if not self._camera_ready(now):
+            self._sign_history.clear()
+            if self.state == MotionState.WAIT_SIGN_AT_WALL:
+                self._state_enter_time = now
+        self._last_camera_time = now
         if self.state in (
             MotionState.PRE_TURN_PAUSE,
             MotionState.TURNING,
@@ -382,6 +399,15 @@ class MotionControllerNode(Node):
             return
 
         now = self.get_clock().now()
+        if self.state in (
+            MotionState.CRUISE_STRAIGHT,
+            MotionState.WAIT_SIGN_AT_WALL,
+            MotionState.APPROACH_GOAL,
+        ) and not self._camera_ready(now):
+            self.stop_robot()
+            self.get_logger().warning("Waiting for camera frames...", throttle_duration_sec=2.0)
+            return
+
         front_msg_fresh = (
             self._last_front_time is not None
             and (now - self._last_front_time).nanoseconds * 1e-9 <= self.sensor_timeout_sec
@@ -436,8 +462,8 @@ class MotionControllerNode(Node):
             if self._pending_sign == SignCommand.GOAL:
                 self._transition(MotionState.APPROACH_GOAL)
             elif self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT):
-                self._prepare_turn(self._pending_sign)
-            elif self._elapsed_in_state() >= self.wait_sign_timeout_sec:
+                self._transition(MotionState.CRUISE_STRAIGHT)
+            elif 0 < self.wait_sign_timeout_sec <= self._elapsed_in_state():
                 if self.lidar_fallback_on_unknown_wall and (
                     d_left is not None or d_right is not None
                 ):
