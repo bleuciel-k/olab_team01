@@ -39,7 +39,6 @@ class MotionState(Enum):
 
     CRUISE_STRAIGHT = "CRUISE_STRAIGHT"
     WAIT_SIGN_AT_WALL = "WAIT_SIGN_AT_WALL"
-    APPROACH_GOAL = "APPROACH_GOAL"
     PRE_TURN_PAUSE = "PRE_TURN_PAUSE"
     TURNING = "TURNING"
     POST_TURN_SETTLE = "POST_TURN_SETTLE"
@@ -168,7 +167,7 @@ class MotionControllerNode(Node):
         # 距離しきい値（ロボット前端・側面からの距離 [m]）
         self.declare_parameter("slowdown_start_distance", 0.45)
         self.declare_parameter("turn_trigger_distance", 0.06)   # 前端6cm（中心約15.7cm = 30cm角の中央）
-        self.declare_parameter("goal_stop_distance", 0.10)      # ひし形標識の壁の手前10cmで停止
+        self.declare_parameter("goal_stop_distance", 0.10)  # 既存 YAML との互換性のために受け付ける
         self.declare_parameter("emergency_stop_distance", 0.04)
         self.declare_parameter("corridor_wall_max_dist", 0.20)  # 通路の壁とみなす側面からの最大距離
         self.declare_parameter("side_center_deadband", 0.008)   # 振動防止用の不感帯 (8mm)
@@ -186,9 +185,6 @@ class MotionControllerNode(Node):
         self.declare_parameter("min_turn_speed", 0.28)
         self.declare_parameter("max_turn_speed", 0.48)
         self.declare_parameter("fallback_turn_speed", 0.40)
-        self.declare_parameter("turn_linear_speed", 0.04)
-        self.declare_parameter("turn_min_front_clearance", 0.08)
-        self.declare_parameter("turn_full_linear_clearance", 0.16)
         self.declare_parameter("yaw_tolerance_deg", 2.0)
         self.declare_parameter("turn_timeout_sec", 8.0)
 
@@ -224,7 +220,6 @@ class MotionControllerNode(Node):
 
         self.slowdown_start_distance = float(gp("slowdown_start_distance"))
         self.turn_trigger_distance = float(gp("turn_trigger_distance"))
-        self.goal_stop_distance = float(gp("goal_stop_distance"))
         self.emergency_stop_distance = float(gp("emergency_stop_distance"))
         self.corridor_wall_max_dist = float(gp("corridor_wall_max_dist"))
         self.side_center_deadband = float(gp("side_center_deadband"))
@@ -240,9 +235,6 @@ class MotionControllerNode(Node):
         self.min_turn_speed = float(gp("min_turn_speed"))
         self.max_turn_speed = float(gp("max_turn_speed"))
         self.fallback_turn_speed = float(gp("fallback_turn_speed"))
-        self.turn_linear_speed = float(gp("turn_linear_speed"))
-        self.turn_min_front_clearance = float(gp("turn_min_front_clearance"))
-        self.turn_full_linear_clearance = float(gp("turn_full_linear_clearance"))
         self.yaw_tolerance_rad = math.radians(float(gp("yaw_tolerance_deg")))
         self.turn_timeout_sec = float(gp("turn_timeout_sec"))
 
@@ -287,19 +279,26 @@ class MotionControllerNode(Node):
         self._last_right_time = now
 
     def _sign_callback(self, msg: String) -> None:
+        if self.state in (MotionState.GOAL_REACHED, MotionState.ERROR_STOP):
+            return
+
+        self._sign_history.append(parse_sign_command(msg.data))
+        goal_count = self._sign_history.count(SignCommand.GOAL)
+        if goal_count >= self.sign_confirm_count:
+            self._transition(MotionState.GOAL_REACHED)
+            self.stop_robot()
+            self.get_logger().info("Goal sign confirmed; stopped.")
+            return
+
         if self.state in (
             MotionState.PRE_TURN_PAUSE,
             MotionState.TURNING,
             MotionState.POST_TURN_SETTLE,
-            MotionState.GOAL_REACHED,
         ):
             return
 
-        cmd = parse_sign_command(msg.data)
-        self._sign_history.append(cmd)
-
-        for candidate in (SignCommand.GOAL, SignCommand.LEFT, SignCommand.RIGHT):
-            if sum(1 for s in self._sign_history if s == candidate) >= self.sign_confirm_count:
+        for candidate in (SignCommand.LEFT, SignCommand.RIGHT):
+            if self._sign_history.count(candidate) >= self.sign_confirm_count:
                 if candidate != self._pending_sign:
                     self._pending_sign = candidate
                     self.get_logger().info(f"Confirmed camera command: {candidate.value}")
@@ -327,26 +326,7 @@ class MotionControllerNode(Node):
 
     def _prepare_turn(self, direction: SignCommand) -> None:
         self._turn_direction = direction
-        if self.pre_turn_pause_sec <= 0.0:
-            self._begin_turn()
-        else:
-            self._transition(MotionState.PRE_TURN_PAUSE)
-
-    def _finish_turn(self) -> None:
-        self._clear_sign_memory()
-        if self.post_turn_settle_sec <= 0.0:
-            self._transition(MotionState.CRUISE_STRAIGHT)
-        else:
-            self.stop_robot()
-            self._transition(MotionState.POST_TURN_SETTLE)
-
-    def _compute_turn_linear_speed(self, d_front: float) -> float:
-        """旋回中の前進速度を計算する（壁が近い場合は減速・0にして衝突を防ぐ）"""
-        if self.turn_linear_speed <= 0.0 or d_front <= self.turn_min_front_clearance:
-            return 0.0
-        span = max(0.01, self.turn_full_linear_clearance - self.turn_min_front_clearance)
-        ratio = max(0.0, min(1.0, (d_front - self.turn_min_front_clearance) / span))
-        return self.turn_linear_speed * ratio
+        self._transition(MotionState.PRE_TURN_PAUSE)
 
     def _begin_turn(self) -> None:
         delta = self.turn_angle_rad if self._turn_direction == SignCommand.LEFT else -self.turn_angle_rad
@@ -442,18 +422,9 @@ class MotionControllerNode(Node):
         cmd = Twist()
 
         if self.state == MotionState.CRUISE_STRAIGHT:
-            if self._pending_sign == SignCommand.GOAL:
-                self._transition(MotionState.APPROACH_GOAL)
-            elif d_front <= self.turn_trigger_distance:
+            if d_front <= self.turn_trigger_distance:
                 if self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT):
                     self._prepare_turn(self._pending_sign)
-                    if self.state == MotionState.TURNING:
-                        cmd.linear.x = self._compute_turn_linear_speed(d_front)
-                        cmd.angular.z = (
-                            self.min_turn_speed
-                            if self._turn_direction == SignCommand.LEFT
-                            else -self.min_turn_speed
-                        )
                 else:
                     self._transition(MotionState.WAIT_SIGN_AT_WALL)
             elif d_front <= self.emergency_stop_distance:
@@ -468,17 +439,8 @@ class MotionControllerNode(Node):
                 cmd.angular.z = self._compute_centering_angular(d_left, d_right)
 
         elif self.state == MotionState.WAIT_SIGN_AT_WALL:
-            if self._pending_sign == SignCommand.GOAL:
-                self._transition(MotionState.APPROACH_GOAL)
-            elif self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT):
+            if self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT):
                 self._prepare_turn(self._pending_sign)
-                if self.state == MotionState.TURNING:
-                    cmd.linear.x = self._compute_turn_linear_speed(d_front)
-                    cmd.angular.z = (
-                        self.min_turn_speed
-                        if self._turn_direction == SignCommand.LEFT
-                        else -self.min_turn_speed
-                    )
             elif self._elapsed_in_state() >= self.wait_sign_timeout_sec:
                 if self.lidar_fallback_on_unknown_wall and (
                     d_left is not None or d_right is not None
@@ -490,27 +452,9 @@ class MotionControllerNode(Node):
                         f"No camera command at wall; fallback turn {fallback.value}."
                     )
                     self._prepare_turn(fallback)
-                    if self.state == MotionState.TURNING:
-                        cmd.linear.x = self._compute_turn_linear_speed(d_front)
-                        cmd.angular.z = (
-                            self.min_turn_speed
-                            if self._turn_direction == SignCommand.LEFT
-                            else -self.min_turn_speed
-                        )
                 else:
                     self.get_logger().error("No camera command received at front wall; stopping.")
                     self._transition(MotionState.ERROR_STOP)
-
-        elif self.state == MotionState.APPROACH_GOAL:
-            if d_front <= self.goal_stop_distance:
-                self.stop_robot()
-                self.get_logger().info(
-                    f"GOAL REACHED! Stopped {d_front * 100.0:.1f} cm before front wall."
-                )
-                self._transition(MotionState.GOAL_REACHED)
-                return
-            cmd.linear.x = self._compute_forward_speed(d_front, self.goal_stop_distance)
-            cmd.angular.z = self._compute_centering_angular(d_left, d_right)
 
         elif self.state == MotionState.PRE_TURN_PAUSE:
             if self._elapsed_in_state() >= self.pre_turn_pause_sec:
@@ -519,43 +463,31 @@ class MotionControllerNode(Node):
         elif self.state == MotionState.TURNING:
             elapsed = self._elapsed_in_state()
             if elapsed >= self.turn_timeout_sec:
-                self.get_logger().warning("Turn timeout reached; finishing turn.")
-                self._finish_turn()
-                if self.state == MotionState.CRUISE_STRAIGHT:
-                    cmd.linear.x = self._compute_turn_linear_speed(d_front)
-                    cmd.angular.z = 0.0
-                else:
-                    return
+                self.get_logger().warning("Turn timeout reached; settling.")
+                self._clear_sign_memory()
+                self._transition(MotionState.POST_TURN_SETTLE)
             elif self._turn_target_yaw is not None and self._current_yaw is not None:
                 err = normalize_angle(self._turn_target_yaw - self._current_yaw)
                 if abs(err) <= self.yaw_tolerance_rad:
-                    self._finish_turn()
-                    if self.state == MotionState.CRUISE_STRAIGHT:
-                        cmd.linear.x = self._compute_turn_linear_speed(d_front)
-                        cmd.angular.z = 0.0
-                    else:
-                        return
-                else:
-                    mag = max(
-                        self.min_turn_speed, min(self.max_turn_speed, self.k_yaw * abs(err))
-                    )
-                    cmd.linear.x = self._compute_turn_linear_speed(d_front)
-                    cmd.angular.z = mag if err > 0.0 else -mag
+                    self.stop_robot()
+                    self._clear_sign_memory()
+                    self._transition(MotionState.POST_TURN_SETTLE)
+                    return
+                mag = max(
+                    self.min_turn_speed, min(self.max_turn_speed, self.k_yaw * abs(err))
+                )
+                cmd.angular.z = mag if err > 0.0 else -mag
             else:
                 if elapsed >= self._turn_duration_sec:
-                    self._finish_turn()
-                    if self.state == MotionState.CRUISE_STRAIGHT:
-                        cmd.linear.x = self._compute_turn_linear_speed(d_front)
-                        cmd.angular.z = 0.0
-                    else:
-                        return
-                else:
-                    cmd.linear.x = self._compute_turn_linear_speed(d_front)
-                    cmd.angular.z = (
-                        self.fallback_turn_speed
-                        if self._turn_direction == SignCommand.LEFT
-                        else -self.fallback_turn_speed
-                    )
+                    self.stop_robot()
+                    self._clear_sign_memory()
+                    self._transition(MotionState.POST_TURN_SETTLE)
+                    return
+                cmd.angular.z = (
+                    self.fallback_turn_speed
+                    if self._turn_direction == SignCommand.LEFT
+                    else -self.fallback_turn_speed
+                )
 
         elif self.state == MotionState.POST_TURN_SETTLE:
             if self._elapsed_in_state() >= self.post_turn_settle_sec:
