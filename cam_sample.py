@@ -45,6 +45,49 @@ def has_arrow_head(profile) -> bool:
     )
 
 
+def is_diamond(contour, x: int, y: int, w: int, h: int, area: float) -> bool:
+    """ひし形（ゴール標識）の輪郭を判定する。"""
+    aspect = w / h
+    if not (0.50 <= aspect <= 1.80):
+        return False
+
+    # 理想的なひし形は外接矩形面積の約50%。正方形/長方形(約1.0)を除外する。
+    rect_fill = area / (w * h)
+    if not (0.30 <= rect_fill <= 0.70):
+        return False
+
+    # 凸包との面積比で矢印などの凹形状を除外する。
+    hull_area = cv2.contourArea(cv2.convexHull(contour))
+    if hull_area <= 0 or (area / hull_area) < 0.85:
+        return False
+
+    perimeter = cv2.arcLength(contour, True)
+    denom_w = max(1, w - 1)
+    denom_h = max(1, h - 1)
+
+    for eps_ratio in (0.02, 0.035, 0.05):
+        poly = cv2.approxPolyDP(contour, eps_ratio * perimeter, True)
+        if len(poly) == 4 and cv2.isContourConvex(poly):
+            pts = [
+                ((px - x) / denom_w, (py - y) / denom_h)
+                for px, py in poly.reshape(-1, 2)
+            ]
+            left_pts = [p for p in pts if p[0] < 0.20]
+            right_pts = [p for p in pts if p[0] > 0.80]
+            top_pts = [p for p in pts if p[1] < 0.20]
+            bottom_pts = [p for p in pts if p[1] > 0.80]
+            if (
+                len(left_pts) == len(right_pts) == len(top_pts) == len(bottom_pts) == 1
+                and 0.20 <= left_pts[0][1] <= 0.80
+                and 0.20 <= right_pts[0][1] <= 0.80
+                and 0.20 <= top_pts[0][0] <= 0.80
+                and 0.20 <= bottom_pts[0][0] <= 0.80
+            ):
+                return True
+
+    return False
+
+
 def detect_sign(
     frame, process_width: int = 320
 ) -> Tuple[str, Optional[Tuple[int, int, int, int]], np.ndarray]:
@@ -89,14 +132,6 @@ def detect_sign(
         ):
             continue
 
-        perimeter = cv2.arcLength(contour, True)
-        polygon = cv2.approxPolyDP(contour, 0.018 * perimeter, True)
-        points = [
-            ((px - x) / (w - 1), (py - y) / (h - 1))
-            for px, py in polygon.reshape(-1, 2)
-        ]
-        left = [py for px, py in points if px < 0.12]
-        right = [py for px, py in points if px > 0.88]
         box = (x, y, w, h)
 
         if w >= 1.15 * h:
@@ -111,14 +146,8 @@ def detect_sign(
             if left_arrow != right_arrow:
                 return ('LEFT' if left_arrow else 'RIGHT'), box, work_frame
 
-        if len(points) == 4 and cv2.isContourConvex(polygon) and 0.65 <= w / h <= 1.55:
-            top = min(points, key=lambda p: p[1])
-            bottom = max(points, key=lambda p: p[1])
-            if (
-                len(left) == len(right) == 1
-                and all(0.25 <= v <= 0.75 for v in (left[0], right[0], top[0], bottom[0]))
-            ):
-                return 'DIAMOND', box, work_frame
+        if is_diamond(contour, x, y, w, h, area):
+            return 'DIAMOND', box, work_frame
 
     return 'NONE', None, work_frame
 

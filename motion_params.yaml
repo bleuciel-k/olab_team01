@@ -46,14 +46,14 @@ motion_controller:
     max_center_angular: 0.35            # 中央補正時の最大角速度 [rad/s]
 
     # 低速コーナリング（旋回）設定
-    turn_angle_deg: 99.0                # 既存90度より10%多く回転
+    turn_angle_deg: 91.0                # 旋回角度 [deg]
     k_yaw: 1.4
     min_turn_speed: 0.28                # 摩擦に負けず低速で回る最小角速度 [rad/s]
     max_turn_speed: 0.48                # 30cm通路向けの安全な最大旋回角速度 [rad/s]
     fallback_turn_speed: 0.40           # /odom が使えない場合の代替角速度
-    turn_linear_speed: 0.04             # 旋回中に前進しながら曲がる速度 [m/s]
+    turn_linear_speed: 0.075            # 旋回中に両輪とも前進回転させる速度 [m/s]
     turn_min_front_clearance: 0.08      # 正面壁がこの距離以下なら前進を0にしてその場旋回 [m]
-    turn_full_linear_clearance: 0.16    # 正面壁がこの距離以上なら旋回中もフル前進速度 [m]
+    turn_full_linear_clearance: 0.14    # 正面壁がこの距離以上なら旋回中もフル前進速度 [m]
     yaw_tolerance_deg: 2.0
     turn_timeout_sec: 8.0
 
