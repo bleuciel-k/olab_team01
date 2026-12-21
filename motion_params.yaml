@@ -46,7 +46,7 @@ motion_controller:
     max_center_angular: 0.35            # 中央補正時の最大角速度 [rad/s]
 
     # 低速コーナリング（旋回）設定
-    turn_angle_deg: 90.0
+    turn_angle_deg: 99.0                # 既存90度より10%多く回転
     k_yaw: 1.4
     min_turn_speed: 0.28                # 摩擦に負けず低速で回る最小角速度 [rad/s]
     max_turn_speed: 0.48                # 30cm通路向けの安全な最大旋回角速度 [rad/s]
