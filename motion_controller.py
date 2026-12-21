@@ -39,6 +39,7 @@ class MotionState(Enum):
 
     CRUISE_STRAIGHT = "CRUISE_STRAIGHT"
     WAIT_SIGN_AT_WALL = "WAIT_SIGN_AT_WALL"
+    APPROACH_GOAL = "APPROACH_GOAL"
     PRE_TURN_PAUSE = "PRE_TURN_PAUSE"
     TURNING = "TURNING"
     POST_TURN_SETTLE = "POST_TURN_SETTLE"
@@ -167,7 +168,7 @@ class MotionControllerNode(Node):
         # 距離しきい値（ロボット前端・側面からの距離 [m]）
         self.declare_parameter("slowdown_start_distance", 0.45)
         self.declare_parameter("turn_trigger_distance", 0.06)   # 前端6cm（中心約15.7cm = 30cm角の中央）
-        self.declare_parameter("goal_stop_distance", 0.10)  # 既存 YAML との互換性のために受け付ける
+        self.declare_parameter("goal_stop_distance", 0.10)      # ひし形標識の壁の手前10cmで停止
         self.declare_parameter("emergency_stop_distance", 0.04)
         self.declare_parameter("corridor_wall_max_dist", 0.20)  # 通路の壁とみなす側面からの最大距離
         self.declare_parameter("side_center_deadband", 0.008)   # 振動防止用の不感帯 (8mm)
@@ -223,6 +224,7 @@ class MotionControllerNode(Node):
 
         self.slowdown_start_distance = float(gp("slowdown_start_distance"))
         self.turn_trigger_distance = float(gp("turn_trigger_distance"))
+        self.goal_stop_distance = float(gp("goal_stop_distance"))
         self.emergency_stop_distance = float(gp("emergency_stop_distance"))
         self.corridor_wall_max_dist = float(gp("corridor_wall_max_dist"))
         self.side_center_deadband = float(gp("side_center_deadband"))
@@ -285,25 +287,19 @@ class MotionControllerNode(Node):
         self._last_right_time = now
 
     def _sign_callback(self, msg: String) -> None:
-        if self.state in (MotionState.GOAL_REACHED, MotionState.ERROR_STOP):
-            return
-
-        self._sign_history.append(parse_sign_command(msg.data))
-        if self._sign_history.count(SignCommand.GOAL) >= self.sign_confirm_count:
-            self._transition(MotionState.GOAL_REACHED)
-            self.stop_robot()
-            self.get_logger().info("Goal sign confirmed; stopped.")
-            return
-
         if self.state in (
             MotionState.PRE_TURN_PAUSE,
             MotionState.TURNING,
             MotionState.POST_TURN_SETTLE,
+            MotionState.GOAL_REACHED,
         ):
             return
 
-        for candidate in (SignCommand.LEFT, SignCommand.RIGHT):
-            if self._sign_history.count(candidate) >= self.sign_confirm_count:
+        cmd = parse_sign_command(msg.data)
+        self._sign_history.append(cmd)
+
+        for candidate in (SignCommand.GOAL, SignCommand.LEFT, SignCommand.RIGHT):
+            if sum(1 for s in self._sign_history if s == candidate) >= self.sign_confirm_count:
                 if candidate != self._pending_sign:
                     self._pending_sign = candidate
                     self.get_logger().info(f"Confirmed camera command: {candidate.value}")
@@ -446,7 +442,9 @@ class MotionControllerNode(Node):
         cmd = Twist()
 
         if self.state == MotionState.CRUISE_STRAIGHT:
-            if d_front <= self.turn_trigger_distance:
+            if self._pending_sign == SignCommand.GOAL:
+                self._transition(MotionState.APPROACH_GOAL)
+            elif d_front <= self.turn_trigger_distance:
                 if self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT):
                     self._prepare_turn(self._pending_sign)
                     if self.state == MotionState.TURNING:
@@ -470,7 +468,9 @@ class MotionControllerNode(Node):
                 cmd.angular.z = self._compute_centering_angular(d_left, d_right)
 
         elif self.state == MotionState.WAIT_SIGN_AT_WALL:
-            if self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT):
+            if self._pending_sign == SignCommand.GOAL:
+                self._transition(MotionState.APPROACH_GOAL)
+            elif self._pending_sign in (SignCommand.LEFT, SignCommand.RIGHT):
                 self._prepare_turn(self._pending_sign)
                 if self.state == MotionState.TURNING:
                     cmd.linear.x = self._compute_turn_linear_speed(d_front)
@@ -500,6 +500,17 @@ class MotionControllerNode(Node):
                 else:
                     self.get_logger().error("No camera command received at front wall; stopping.")
                     self._transition(MotionState.ERROR_STOP)
+
+        elif self.state == MotionState.APPROACH_GOAL:
+            if d_front <= self.goal_stop_distance:
+                self.stop_robot()
+                self.get_logger().info(
+                    f"GOAL REACHED! Stopped {d_front * 100.0:.1f} cm before front wall."
+                )
+                self._transition(MotionState.GOAL_REACHED)
+                return
+            cmd.linear.x = self._compute_forward_speed(d_front, self.goal_stop_distance)
+            cmd.angular.z = self._compute_centering_angular(d_left, d_right)
 
         elif self.state == MotionState.PRE_TURN_PAUSE:
             if self._elapsed_in_state() >= self.pre_turn_pause_sec:
