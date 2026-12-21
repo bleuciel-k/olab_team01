@@ -72,10 +72,21 @@ def detect_sign(
 
     for contour in sorted(contours, key=cv2.contourArea, reverse=True):
         area = cv2.contourArea(contour)
-        if not 0.001 * height * width <= area <= 0.50 * height * width:
+        if not 0.001 * height * width <= area <= 0.85 * height * width:
             continue
         x, y, w, h = cv2.boundingRect(contour)
-        if min(w, h) < 12 or x == 0 or y == 0 or x + w == width or y + h == height:
+        border_touches = (
+            int(x == 0)
+            + int(y == 0)
+            + int(x + w == width)
+            + int(y + h == height)
+        )
+        if (
+            min(w, h) < 12
+            or w >= int(width * 0.96)
+            or h >= int(height * 0.96)
+            or border_touches >= 2
+        ):
             continue
 
         perimeter = cv2.arcLength(contour, True)
