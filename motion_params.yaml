@@ -30,7 +30,7 @@ motion_controller:
     # 3. 距離しきい値（ロボット前端・側面からの距離 [m]）
     # ---------------------------------------------------------
     slowdown_start_distance: 0.45       # 正面壁が 45 cm 以内に近づいたら減速開始
-    turn_trigger_distance: 0.13        # 前端 6 cm（中心約 15.7 cm = 30cm角の中央で旋回）
+    turn_trigger_distance: 0.16        # スムーズな弧旋回のため少し手前から旋回開始
     goal_stop_distance: 0.10            # ひし形標識の壁の手前 10 cm で停止
     emergency_stop_distance: 0.04
     corridor_wall_max_dist: 0.20        # 通路の壁とみなす側面からの最大距離
@@ -40,8 +40,8 @@ motion_controller:
     # 4. 30cm通路向けの低速・制御ゲイン設定
     # ---------------------------------------------------------
     control_hz: 20.0
-    cruise_linear_speed: 0.10           # 安全な低速直進速度 [m/s]
-    approach_min_speed: 0.045           # 壁直前での最低微速 [m/s]
+    cruise_linear_speed: 0.15           # 直線コースの巡航速度 [m/s]
+    approach_min_speed: 0.06            # 旋回手前での最低前進速度 [m/s]
     k_wall_center: 1.8                  # 通路中央維持の P ゲイン
     max_center_angular: 0.35            # 中央補正時の最大角速度 [rad/s]
 
@@ -51,6 +51,9 @@ motion_controller:
     min_turn_speed: 0.28                # 摩擦に負けず低速で回る最小角速度 [rad/s]
     max_turn_speed: 0.48                # 30cm通路向けの安全な最大旋回角速度 [rad/s]
     fallback_turn_speed: 0.40           # /odom が使えない場合の代替角速度
+    turn_linear_speed: 0.04             # 旋回中に前進しながら曲がる速度 [m/s]
+    turn_min_front_clearance: 0.08      # 正面壁がこの距離以下なら前進を0にしてその場旋回 [m]
+    turn_full_linear_clearance: 0.16    # 正面壁がこの距離以上なら旋回中もフル前進速度 [m]
     yaw_tolerance_deg: 2.0
     turn_timeout_sec: 8.0
 
@@ -59,8 +62,8 @@ motion_controller:
     # ---------------------------------------------------------
     sign_history_len: 3
     sign_confirm_count: 2
-    pre_turn_pause_sec: 0.15
-    post_turn_settle_sec: 0.25
+    pre_turn_pause_sec: 0.0
+    post_turn_settle_sec: 0.0
     wait_sign_timeout_sec: 5.0
     sensor_timeout_sec: 1.0
     require_front_distance: false       # 壁なしテスト用: false なら距離未受信でも走行（迷路本番は true 推奨）
