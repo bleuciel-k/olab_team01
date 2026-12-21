@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # 4つのファイル (wall_distance_node.py, cam_sample.py, motion_controller.py + motion_params.yaml)
-# を1つのコマンドで同時起動し、Ctrl+C または `bash run_all.sh stop` で確実に停止するランチャースクリプト
+# をラズパイ上でオンボード起動し、Ctrl+C または `bash run_all.sh stop` で確実に停止するランチャースクリプト。
+# - `bash run_all.sh`        : ROS トピック (/image_raw) を低解像度でオンボード処理 (ヘッドレス)
+# - `bash run_all.sh camera` : カメラデバイス (/dev/video0) を直接低解像度キャプチャしてオンボード処理
+# - `bash run_all.sh viewer` : PC 側で軽量 JPEG デバッグ画像 (/sign_debug/compressed) を表示
+# - `bash run_all.sh stop`   : 全ノード停止 + 停止指令 (/cmd_vel = 0) 送信
 
 set -u
 
@@ -26,12 +30,25 @@ send_stop_cmd() {
 # `bash run_all.sh stop` で別ターミナルからも即時停止できるようにする
 if [ "${1:-}" = "stop" ]; then
   echo "[run_all] 実行中のノードを停止し、ロボットに停止指令を送信します..."
-  pkill -INT -f "motion_controller.py|wall_distance_node.py|cam_sample.py" 2>/dev/null || true
+  pkill -INT -f "motion_controller.py|wall_distance_node.py|cam_sample.py|debug_viewer.py" 2>/dev/null || true
   sleep 0.5
-  pkill -KILL -f "motion_controller.py|wall_distance_node.py|cam_sample.py" 2>/dev/null || true
+  pkill -KILL -f "motion_controller.py|wall_distance_node.py|cam_sample.py|debug_viewer.py" 2>/dev/null || true
   send_stop_cmd
   echo "[run_all] 停止しました。"
   exit 0
+fi
+
+# `bash run_all.sh viewer` で PC 側から軽量デバッグ映像を表示する
+if [ "${1:-}" = "viewer" ]; then
+  shift
+  echo "[run_all] debug_viewer.py を起動します..."
+  exec python3 "$SCRIPT_DIR/debug_viewer.py" "$@"
+fi
+
+CAM_SOURCE_ARGS=()
+if [ "${1:-}" = "camera" ]; then
+  shift
+  CAM_SOURCE_ARGS=(-p source_mode:=camera)
 fi
 
 PIDS=()
@@ -70,8 +87,13 @@ echo "[run_all] 1/3 wall_distance_node.py を起動します..."
 python3 "$SCRIPT_DIR/wall_distance_node.py" &
 PIDS+=($!)
 
-echo "[run_all] 2/3 cam_sample.py を起動します..."
-python3 "$SCRIPT_DIR/cam_sample.py" --ros-args -p show_image:=true &
+echo "[run_all] 2/3 cam_sample.py (低解像度・ラズパイ内判定モード) を起動します..."
+python3 "$SCRIPT_DIR/cam_sample.py" --ros-args \
+  -p show_image:=false \
+  -p process_width:=320 \
+  -p process_fps:=10.0 \
+  -p publish_debug_image:=true \
+  "${CAM_SOURCE_ARGS[@]}" &
 PIDS+=($!)
 
 # センサー・カメラノードの起動を少し待ってから移動制御ノードを起動する

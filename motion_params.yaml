@@ -61,7 +61,7 @@ motion_controller:
     sign_confirm_count: 2
     pre_turn_pause_sec: 0.15
     post_turn_settle_sec: 0.25
-    wait_sign_timeout_sec: 1.5
+    wait_sign_timeout_sec: 5.0
     sensor_timeout_sec: 1.0
     require_front_distance: false       # 壁なしテスト用: false なら距離未受信でも走行（迷路本番は true 推奨）
     treat_nan_front_as_clear: true      # 正面距離が NaN（壁なし）のとき前方クリア(10m)として走行
